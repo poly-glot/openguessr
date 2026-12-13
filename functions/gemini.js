@@ -1,46 +1,20 @@
 /**
  * Gemini AI service for generating random Street View locations.
  *
- * In production: Calls Vertex AI Gemini API to generate coordinates,
- *                then validates Street View coverage via Maps metadata API.
- * In local dev:  Falls back to static locations list (no Vertex AI credentials).
- *
- * Follows the same REST API pattern as hooklab (webhook project) for
- * cross-region Vertex AI access with GCP metadata server tokens.
+ * In production: Calls the Gemini API with an AI Studio key to generate
+ *                coordinates, then validates Street View coverage via the
+ *                Maps metadata API.
+ * In local dev:  Falls back to static locations list (no API keys).
  */
 
 const { locations } = require('./locations')
 
 // ── Config ────────────────────────────────────────────────────────
 
-const PROJECT_ID = process.env.GCP_PROJECT || process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || 'demo-openguessr'
-const VERTEX_AI_LOCATION = process.env.VERTEX_AI_LOCATION || 'europe-west2'
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
-const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY || ''
-const GCP_METADATA_TOKEN_URL = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token'
-const TOKEN_CACHE_BUFFER = 60_000
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
+const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`
 
 const isEmulator = process.env.FUNCTIONS_EMULATOR === 'true'
-
-// ── Access token (cached) ─────────────────────────────────────────
-
-let cachedToken = null
-
-async function getAccessToken () {
-  if (cachedToken && cachedToken.expiresAt > Date.now() + TOKEN_CACHE_BUFFER) {
-    return cachedToken.token
-  }
-  const res = await fetch(GCP_METADATA_TOKEN_URL, {
-    headers: { 'Metadata-Flavor': 'Google' }
-  })
-  if (!res.ok) throw new Error(`Failed to get access token: ${res.status}`)
-  const data = await res.json()
-  cachedToken = {
-    token: data.access_token,
-    expiresAt: Date.now() + data.expires_in * 1000
-  }
-  return cachedToken.token
-}
 
 // ── Gemini prompt ─────────────────────────────────────────────────
 
@@ -85,14 +59,14 @@ Return a JSON array. Each object: {"lat": number, "lng": number, "country": "XX"
  * @param {number} count - Number of locations to generate
  * @returns {Promise<Array<{lat: number, lng: number, country: string}>>}
  */
-async function generateLocations (count = 50) {
-  if (isEmulator || !GOOGLE_MAPS_API_KEY) {
+async function generateLocations (count = 50, { geminiApiKey, mapsApiKey } = {}) {
+  if (isEmulator || !geminiApiKey || !mapsApiKey) {
     console.log('Emulator mode or no Maps API key — using static locations')
     return shuffleArray([...locations]).slice(0, count)
   }
 
   try {
-    const raw = await callGemini(count)
+    const raw = await callGemini(count, geminiApiKey)
     const parsed = parseGeminiResponse(raw)
 
     if (!parsed || parsed.length === 0) {
@@ -100,7 +74,7 @@ async function generateLocations (count = 50) {
       return shuffleArray([...locations]).slice(0, count)
     }
 
-    const validated = await validateStreetViewCoverage(parsed)
+    const validated = await validateStreetViewCoverage(parsed, mapsApiKey)
     console.log(`Gemini generated ${parsed.length} locations, ${validated.length} have Street View coverage`)
 
     if (validated.length === 0) {
@@ -115,10 +89,7 @@ async function generateLocations (count = 50) {
   }
 }
 
-async function callGemini (count) {
-  const token = await getAccessToken()
-  const url = `https://${VERTEX_AI_LOCATION}-aiplatform.googleapis.com/v1/projects/${PROJECT_ID}/locations/${VERTEX_AI_LOCATION}/publishers/google/models/${GEMINI_MODEL}:generateContent`
-
+async function callGemini (count, apiKey) {
   const body = {
     contents: [{
       role: 'user',
@@ -134,10 +105,10 @@ async function callGemini (count) {
     }
   }
 
-  const res = await fetch(url, {
+  const res = await fetch(GEMINI_URL, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${token}`,
+      'x-goog-api-key': apiKey,
       'Content-Type': 'application/json'
     },
     body: JSON.stringify(body)
@@ -174,7 +145,7 @@ function parseGeminiResponse (text) {
 
 // ── Street View validation ────────────────────────────────────────
 
-async function validateStreetViewCoverage (locations) {
+async function validateStreetViewCoverage (locations, apiKey) {
   const validated = []
 
   // Process in batches of 10 to avoid rate limits
@@ -182,7 +153,7 @@ async function validateStreetViewCoverage (locations) {
     const batch = locations.slice(i, i + 10)
     const results = await Promise.all(batch.map(async (loc) => {
       try {
-        const url = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${loc.lat},${loc.lng}&radius=1000&key=${GOOGLE_MAPS_API_KEY}`
+        const url = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${loc.lat},${loc.lng}&radius=1000&key=${apiKey}`
         const res = await fetch(url)
         const data = await res.json()
 
