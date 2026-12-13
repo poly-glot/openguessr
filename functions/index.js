@@ -10,6 +10,8 @@ setGlobalOptions({
 })
 
 const googleMapsApiKey = defineSecret('openguessr-GOOGLE_MAPS_API_KEY')
+const geminiApiKey = defineSecret('openguessr-GEMINI_API_KEY')
+const placesApiKeys = () => ({ geminiApiKey: geminiApiKey.value(), mapsApiKey: googleMapsApiKey.value() })
 const { getAuth } = require('firebase-admin/auth')
 const { getDatabase } = require('firebase-admin/database')
 const { v4: uuid } = require('uuid')
@@ -556,7 +558,7 @@ exports.generateLocationPool = onSchedule(
     schedule: 'every 24 hours',
     timeZone: 'UTC',
     region,
-    secrets: [googleMapsApiKey]
+    secrets: [googleMapsApiKey, geminiApiKey]
   },
   async () => {
     const database = db()
@@ -575,7 +577,7 @@ exports.generateLocationPool = onSchedule(
     const batchSize = Math.min(50, maxPoolSize - currentSize)
     console.log(`Generating ${batchSize} new locations via Gemini (pool: ${currentSize}/${maxPoolSize})`)
 
-    const newLocations = await generateLocations(batchSize)
+    const newLocations = await generateLocations(batchSize, placesApiKeys())
     const added = await addLocationsToPool(poolRef, snapshot, newLocations)
 
     console.log(`Added ${added} new locations to pool (total: ${currentSize + added})`)
@@ -588,7 +590,7 @@ exports.generateLocationPool = onSchedule(
  * Host-only — requires auth. Call from admin tooling or CLI.
  */
 exports.seedLocationPool = onCall(
-  { enforceAppCheck: false, region, secrets: [googleMapsApiKey] },
+  { enforceAppCheck: false, region, secrets: [googleMapsApiKey, geminiApiKey] },
   async (request) => {
     const uid = request.auth?.uid
     if (!uid) throw new HttpsError('unauthenticated', 'You are not logged in')
@@ -614,7 +616,7 @@ exports.seedLocationPool = onCall(
     }
 
     const count = Math.min(request.data?.count || 50, maxPoolSize - currentSize)
-    const newLocations = await generateLocations(count)
+    const newLocations = await generateLocations(count, placesApiKeys())
     const added = await addLocationsToPool(poolRef, snapshot, newLocations)
 
     return { added, totalPool: currentSize + added }
