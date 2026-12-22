@@ -3,8 +3,8 @@
 Free, open source GeoGuessr-style multiplayer game. See a Google Street View panorama, guess which country it's from,
 and compete with friends on a live leaderboard.
 
-Vanilla JavaScript frontend with Lit web components, Firebase Cloud Functions for game logic, Realtime Database for
-live state, and Vertex AI Gemini for generating random street-level locations. Deployed to Firebase Hosting.
+Vanilla JavaScript frontend with Lit web components, Firebase Cloud Functions for game logic and Realtime Database for
+live state. Deployed to Firebase Hosting.
 
 ---
 
@@ -67,8 +67,6 @@ the answer before moving on. After round 5 is revealed, the game automatically e
 | `requestHostPromotion` | Required   | Request a democratic vote to become host                     |
 | `voteOnHostPromotion`  | Required   | Cast approve/reject vote on a promotion request              |
 | `resolveHostPromotion` | Required   | Finalize promotion vote after timeout                        |
-| `generateLocationPool` | Scheduled  | Daily Gemini-powered location generation                     |
-| `seedLocationPool`     | Required   | Manual trigger to populate location pool                     |
 | `cleanup`              | Scheduled  | Remove games older than 24 hours                             |
 
 ---
@@ -76,26 +74,14 @@ the answer before moving on. After round 5 is revealed, the game automatically e
 ## How Locations Are Sourced
 
 Each game needs 5 random street-level coordinates with confirmed Google Street View coverage. The system uses
-a two-tier strategy: an AI-generated location pool as the primary source, with a static fallback.
+a saved location pool as the primary source, with a static fallback.
 
 ![Location Sourcing](diagrams/05-location-sourcing.svg)
 
 ### The Location Pool
 
-A scheduled Cloud Function runs every 24 hours and calls **Vertex AI Gemini 2.5 Flash** to generate 50 new
-coordinates. The prompt instructs Gemini to:
-
-- Spread locations across different countries and continents
-- Mix urban, suburban, and rural settings
-- Avoid famous landmarks and tourist attractions
-- Prefer residential streets, local roads, small towns, and ordinary neighbourhoods
-- Return precise coordinates (6 decimal places) with ISO country codes
-
-Each candidate coordinate is then validated against the **Google Maps Street View Metadata API** (in batches
-of 10) to confirm actual panorama coverage exists within 1km. Only validated coordinates enter the pool.
-
-The pool is capped at 500 entries. New entries are deduplicated against existing ones by rounding to 2 decimal
-places (~1.1km precision) to avoid near-duplicates.
+The `location-pool` in Realtime Database holds coordinates that were checked for Street View coverage when they were
+added. Nothing adds to it any more, so it stays as it is.
 
 ### Game Creation
 
@@ -104,13 +90,12 @@ When `createGame` is called, the function reads the location pool from Realtime 
 - **Pool has >= 5 entries**: shuffle and pick 5 random locations
 - **Pool is empty or too small**: fall back to ~100 hardcoded coordinates in `functions/locations.js`
 
-The static fallback covers major cities across 6 continents, so games always work -- even on a fresh deployment
-before the first Gemini run.
+The static fallback covers major cities across 6 continents, so games always work, even on a fresh deployment with an
+empty pool.
 
 ### Local Development
 
-In emulator mode (`FUNCTIONS_EMULATOR=true`), the Gemini API is never called. Location generation returns
-shuffled static locations instead, so no API keys or GCP credentials are needed for local development.
+The emulator starts with an empty pool, so games use the static locations and no API keys or GCP credentials are needed for local development.
 
 ---
 
@@ -171,12 +156,11 @@ openguessr/
 |   +-- 03-request-flow.svg
 |   +-- 04-scoring-logic.mmd            # Score calculation
 |   +-- 04-scoring-logic.svg
-|   +-- 05-location-sourcing.mmd        # Gemini + fallback
+|   +-- 05-location-sourcing.mmd        # Pool + fallback
 |   +-- 05-location-sourcing.svg
 +-- functions/
 |   +-- index.js                        # 11 Cloud Functions
 |   +-- locations.js                    # ~100 static coordinates
-|   +-- gemini.js                       # Vertex AI integration
 |   +-- functions.test.js               # Unit tests
 |   +-- package.json
 +-- public/
@@ -320,9 +304,6 @@ via Terraform in the `firebase-cloud` repository.
 |------------------------|------------------|------------------------------------------|
 | `VITE_USE_EMULATORS`   | `true` (dev)     | Enable Firebase emulators in frontend    |
 | `VITE_GOOGLE_MAPS_API_KEY` | (none)       | Google Maps API key for Street View      |
-| `GOOGLE_MAPS_API_KEY`  | (none)           | Maps API key for Cloud Functions         |
-| `VERTEX_AI_LOCATION`   | `europe-west2`   | Vertex AI region for Gemini              |
-| `GEMINI_MODEL`         | `gemini-2.5-flash`| Gemini model for location generation    |
 
 ---
 
@@ -402,14 +383,11 @@ as token claims (`{ roomHost: roomId }`), so the host role is cryptographically 
 merely stored as a database field. A malicious client cannot promote itself to host by writing directly to the
 database.
 
-### AI-generated location pool over a static list
+### Saved location pool over a static list
 
-A static list of 100 coordinates goes stale quickly; regular players memorise the set within a few sessions.
-The Gemini-powered pool generates 50 fresh coordinates daily, each validated against the Street View Metadata
-API, keeping the game interesting without manual curation. The prompt explicitly requests ordinary residential
-streets and steers clear of landmarks, because instantly recognisable locations such as the Eiffel Tower or
-Times Square make the game far too easy. The static list remains as a fallback for fresh deployments, emulator
-mode, and Gemini outages.
+A static list of 100 coordinates goes stale quickly; regular players memorise the set within a few sessions. The saved
+pool adds ordinary residential streets and steers clear of landmarks, because instantly recognisable locations such as
+the Eiffel Tower or Times Square make the game far too easy. The static list remains as a fallback.
 
 ### Host-controlled round transitions over automatic timers
 

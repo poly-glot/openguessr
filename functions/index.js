@@ -1,7 +1,6 @@
 const { setGlobalOptions } = require('firebase-functions/v2')
 const { onCall, HttpsError } = require('firebase-functions/v2/https')
 const { onSchedule } = require('firebase-functions/v2/scheduler')
-const { defineSecret } = require('firebase-functions/params')
 const { initializeApp } = require('firebase-admin/app')
 
 setGlobalOptions({
@@ -9,14 +8,10 @@ setGlobalOptions({
   serviceAccount: 'openguessr-runtime@firebase-cloud-491613.iam.gserviceaccount.com'
 })
 
-const googleMapsApiKey = defineSecret('openguessr-GOOGLE_MAPS_API_KEY')
-const geminiApiKey = defineSecret('openguessr-GEMINI_API_KEY')
-const placesApiKeys = () => ({ geminiApiKey: geminiApiKey.value(), mapsApiKey: googleMapsApiKey.value() })
 const { getAuth } = require('firebase-admin/auth')
 const { getDatabase } = require('firebase-admin/database')
 const { v4: uuid } = require('uuid')
 const { locations } = require('./locations')
-const { generateLocations, shuffleArray } = require('./gemini')
 
 initializeApp()
 
@@ -112,7 +107,7 @@ exports.createGame = onCall(
 
     const roomId = uuid()
 
-    // Pick 5 random locations from AI-generated pool, falling back to static list
+    // Pick 5 random locations from the saved pool, falling back to static list
     const selected = await pickLocationsFromPool(db(), TOTAL_ROUNDS)
 
     const rounds = {}
@@ -499,7 +494,7 @@ exports.startGame = onCall(
 // ── Location pool ─────────────────────────────────────────────────
 
 /**
- * Pick N random locations from the AI-generated pool.
+ * Pick N random locations from the saved pool.
  * Falls back to static locations if pool is empty or too small.
  */
 async function pickLocationsFromPool (database, count) {
@@ -521,107 +516,13 @@ async function pickLocationsFromPool (database, count) {
   return shuffleArray([...locations]).slice(0, count)
 }
 
-/**
- * Deduplicate and push new locations into the pool.
- * Returns the number of locations actually added.
- */
-async function addLocationsToPool (poolRef, existingSnapshot, newLocations) {
-  const existing = existingSnapshot.val() || {}
-  const existingCoords = new Set(
-    Object.values(existing).map(l => `${l.lat.toFixed(2)},${l.lng.toFixed(2)}`)
-  )
-
-  let added = 0
-  for (const loc of newLocations) {
-    const key = `${loc.lat.toFixed(2)},${loc.lng.toFixed(2)}`
-    if (!existingCoords.has(key)) {
-      await poolRef.push({
-        lat: loc.lat,
-        lng: loc.lng,
-        country: loc.country,
-        addedAt: Date.now()
-      })
-      existingCoords.add(key)
-      added++
-    }
+function shuffleArray (arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]]
   }
-  return added
+  return arr
 }
-
-/**
- * Scheduled function: calls Gemini to generate locations and
- * adds them to the location-pool in Realtime Database.
- * Runs daily. Keeps pool capped at ~500 entries.
- */
-exports.generateLocationPool = onSchedule(
-  {
-    schedule: 'every 24 hours',
-    timeZone: 'UTC',
-    region,
-    secrets: [googleMapsApiKey, geminiApiKey]
-  },
-  async () => {
-    const database = db()
-    const poolRef = database.ref('location-pool')
-
-    // Check current pool size
-    const snapshot = await poolRef.once('value')
-    const currentSize = snapshot.numChildren()
-    const maxPoolSize = 500
-
-    if (currentSize >= maxPoolSize) {
-      console.log(`Location pool already has ${currentSize} entries (max ${maxPoolSize}), skipping generation`)
-      return null
-    }
-
-    const batchSize = Math.min(50, maxPoolSize - currentSize)
-    console.log(`Generating ${batchSize} new locations via Gemini (pool: ${currentSize}/${maxPoolSize})`)
-
-    const newLocations = await generateLocations(batchSize, placesApiKeys())
-    const added = await addLocationsToPool(poolRef, snapshot, newLocations)
-
-    console.log(`Added ${added} new locations to pool (total: ${currentSize + added})`)
-    return null
-  }
-)
-
-/**
- * Manual trigger to populate the location pool on demand.
- * Host-only — requires auth. Call from admin tooling or CLI.
- */
-exports.seedLocationPool = onCall(
-  { enforceAppCheck: false, region, secrets: [googleMapsApiKey, geminiApiKey] },
-  async (request) => {
-    const uid = request.auth?.uid
-    if (!uid) throw new HttpsError('unauthenticated', 'You are not logged in')
-
-    // Only allow users who are currently hosting an active game
-    const database = db()
-    const gamesSnapshot = await database.ref('games')
-      .orderByChild('hostId')
-      .equalTo(uid)
-      .limitToFirst(1)
-      .get()
-    if (!gamesSnapshot.exists()) {
-      throw new HttpsError('permission-denied', 'Only active game hosts can seed the location pool')
-    }
-
-    const maxPoolSize = 500
-    const poolRef = database.ref('location-pool')
-    const snapshot = await poolRef.once('value')
-    const currentSize = snapshot.numChildren()
-
-    if (currentSize >= maxPoolSize) {
-      return { added: 0, totalPool: currentSize }
-    }
-
-    const count = Math.min(request.data?.count || 50, maxPoolSize - currentSize)
-    const newLocations = await generateLocations(count, placesApiKeys())
-    const added = await addLocationsToPool(poolRef, snapshot, newLocations)
-
-    return { added, totalPool: currentSize + added }
-  }
-)
 
 // ── Host Promotion ───────────────────────────────────────────────
 
